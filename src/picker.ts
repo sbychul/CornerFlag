@@ -1,7 +1,7 @@
 // Picking teams, shared by Settings and the first run (Figma Menu & windows 6–10, First-run B1–B4): league dropdown
 // and crest grid, search across all leagues, the pick sheet and the ordered team list.
 import { ICON, crest, esc } from "./common.ts";
-import { BASE } from "./espn.ts";
+import { BASE, fold } from "./espn.ts";
 import type { Team } from "./common.ts";
 
 export const MAX = 4;
@@ -57,9 +57,6 @@ function kit(button: HTMLElement) {
   colors.get(id)!.then((c) => button.querySelector<HTMLElement>(".kit")!.style.background = c, () => colors.delete(id));
 }
 
-// Accents off, so "atletico" finds Atlético; ø is a letter of its own, so "brondby" finds Brøndby. Folding keeps the
-// length of Latin names, so the match can be bolded in place.
-const fold = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/ø/g, "o");
 function mark(text: string, q: string) {
   const i = fold(text).indexOf(q);
   return i < 0 ? esc(text) : `${esc(text.slice(0, i))}<b>${esc(text.slice(i, i + q.length))}</b>${esc(text.slice(i + q.length))}`;
@@ -86,6 +83,7 @@ export function browser(o: Browse) {
   let league = o.league;
   let shown: Team[] = [];
   let found: Team[] = [];
+  let foundFor = ""; // the query `found` answers: while a slow league loads, the list still shows the last one's
   let active = -1;
   const el = document.createElement("div");
   el.className = "browse";
@@ -188,6 +186,7 @@ export function browser(o: Browse) {
     const failed = all.some((r) => r.status === "rejected");
     const taken = o.taken();
     found = all.flatMap((r) => (r.status === "fulfilled" ? r.value : [])).filter((t) => fold(t.short).includes(q) || fold(t.name).includes(q));
+    foundFor = q;
     active = found.findIndex((t) => !taken.has(t.id));
     const n = found.length;
     $(".count").textContent =
@@ -203,10 +202,11 @@ export function browser(o: Browse) {
     paintFound();
   }
   input.addEventListener("input", search);
+  const current = () => foundFor === fold(input.value.trim());
   list.addEventListener("click", (e) => {
     const r = (e.target as Element).closest(".pick:not(.taken)");
     const i = [...list.children].indexOf(r!);
-    if (i >= 0) choose(found[i], true);
+    if (i >= 0 && current()) choose(found[i], true);
   });
   input.addEventListener("keydown", (e) => {
     const taken = o.taken();
@@ -214,7 +214,7 @@ export function browser(o: Browse) {
     if (step && found.length && !results.hidden) {
       e.preventDefault();
       for (let i = active + step; i >= 0 && i < found.length; i += step) if (!taken.has(found[i].id)) return (active = i), paintFound();
-    } else if (e.key === "Enter" && !results.hidden && found[active]) choose(found[active], true);
+    } else if (e.key === "Enter" && !results.hidden && found[active] && current()) choose(found[active], true);
     else if (e.key === "Escape" && !o.escape && input.value) e.stopPropagation(), (input.value = ""), search();
   });
 

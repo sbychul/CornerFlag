@@ -1,6 +1,6 @@
 [package]
 name = "cornerflag"
-version = "1.2.0"
+version = "1.2.1"
 description = "Minimal football widget for the Windows desktop"
 authors = ["sbychul"]
 edition = "2024"

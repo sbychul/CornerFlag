@@ -83,6 +83,19 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![show_menu, set_autostart, quit])
+        // The popups live for the app's lifetime and only hide: Alt+F4 destroyed Settings or About, which then never
+        // opened again, and the menu's expect() panicked. Closing the widget quits, so a Windows logoff, restart or
+        // installer (WM_CLOSE) isn't held up.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    window.app_handle().exit(0);
+                } else {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             // The windows are see-through via CSS only. SWCA acrylic was tried (verification.md 6) but it painted
             // the whole window rect, cut corner included, hid the backdrop almost completely, and the window

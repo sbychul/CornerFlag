@@ -2,10 +2,10 @@
 // and click/drag/menu (design 3).
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { LogicalSize, PhysicalPosition, getCurrentWindow, monitorFromPoint, primaryMonitor } from "@tauri-apps/api/window";
+import { emit, listen } from "@tauri-apps/api/event";
+import { LogicalSize, getCurrentWindow, monitorFromPoint, primaryMonitor } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ICON, REPO, crest, crestFallback, esc, fmtDate, fmtTime, keepOnScreen, load, newerRelease, read, spot, spotLength, write } from "./common.ts";
+import { ICON, MAC, REPO, crest, crestFallback, esc, fmtDate, fmtTime, keepOnScreen, load, newerRelease, read, spot, spotLength, write } from "./common.ts";
 import { BASE, backoff, due, hidden, motion, nextDelay, pick, refine, searchUrl, watching } from "./espn.ts";
 import type { Settings, Team } from "./common.ts";
 import type { Backoff, Failure, Match, Motion, Side } from "./espn.ts";
@@ -67,6 +67,13 @@ async function get(path: string) {
   });
 }
 
+/** The menu and About show these: on macOS they see the localStorage writes late (issue #1), so the event carries them. */
+const tell = () =>
+  emit("status", {
+    cooldown: Math.max(cooldownUntil, blockedUntil),
+    lastOk: Object.fromEntries(slots.map((t) => [t.team.id, read<number>(`cf.lastOk.${t.team.id}`) ?? 0])),
+  });
+
 type Board = (id: string) => Promise<any>;
 type Move = [how: Motion | undefined, prev: Match | undefined];
 const still: Move = [undefined, undefined];
@@ -92,8 +99,15 @@ async function full(team: string, board: Board, broken: (b: Backoff) => void) {
 async function fetchSlot(t: Slot, board: Board, broken: (b: Backoff) => void) {
   let m = t.shown;
   if (m && watching(m, Date.now())) {
-    m = refine(m, await board(m.id));
-    if (m.state === "post") m = await full(t.team.id, board, broken);
+    // A scoreboard that fails for good (gone, doesn't parse) falls back to the schedules, as in full(): thrown, it
+    // stopped the live match for an hour. Other failures still back off.
+    try {
+      m = refine(m, await board(m.id));
+    } catch (e) {
+      if (backoff(e as Failure, 1).kind !== "permanent") throw e;
+      m = undefined;
+    }
+    if (!m || m.state === "post") m = await full(t.team.id, board, broken);
   } else m = await full(t.team.id, board, broken);
   return m;
 }
@@ -121,7 +135,9 @@ async function tick() {
       moves.set(t, [t.cached ? undefined : motion(t.shown, m), t.shown]);
       // A broken scoreboard still shows the schedule's match, but counts as a failure: twice in a row, ⚠.
       const fail = broken ? { fails: t.fails + 1, failure: broken } : { fails: 0, failure: undefined };
-      Object.assign(t, { shown: m, loading: false, cached: false, ...fail, period: nextDelay(m, Date.now()) });
+      // With the scoreboard broken, each refresh is three requests (it and both schedules): a minute apart at most.
+      const period = Math.max(nextDelay(m, Date.now()), broken ? 60_000 : 0);
+      Object.assign(t, { shown: m, loading: false, cached: false, ...fail, period });
       write(`cf.match.${t.team.id}`, m ?? null);
       write(`cf.lastOk.${t.team.id}`, Date.now());
     } catch (e) {
@@ -136,6 +152,7 @@ async function tick() {
   for (const t of ran) t.due = end + t.period;
   for (const t of slots) t.due = Math.max(t.due, blockedUntil);
   write("cf.cooldown", Math.max(cooldownUntil, blockedUntil));
+  tell();
   busy = false;
   try {
     render(moves);
@@ -168,6 +185,7 @@ function refresh() {
   if (busy || now < Math.max(cooldownUntil, blockedUntil)) return;
   cooldownUntil = now + 5000;
   write("cf.cooldown", cooldownUntil);
+  tell();
   // Fixed 2 s spin, whatever the network takes. A script animation survives the re-render's detach/re-attach.
   refreshButton.classList.add("spinning");
   refreshButton.firstElementChild!
@@ -192,7 +210,9 @@ const team = (t: Side) =>
 // Every render makes a new dot; a negative delay from the wall clock keeps its 1.4 s pulse on one beat across refreshes.
 // Rows say HT and FT where the card has room for Half-Time and Full-Time.
 const status = (m: Match, row: boolean) =>
-  m.detail === "HT"
+  m.delayed
+    ? badge("Delayed", "#ff9f0a")
+    : m.detail === "HT"
     ? badge(row ? "HT" : "Half-Time", "#ffd60a")
     : `<div class="clock"><i class="dot" style="--phase:-${Date.now() % 1400}ms"></i>${esc(m.detail)}</div>`;
 
@@ -344,9 +364,12 @@ async function place() {
   if (p) return keepOnScreen(win, { x: p.x, y: p.y - (await aboveBy(geo, p)) });
   const m = await primaryMonitor();
   if (!m) return;
+  // In spot units like keepOnScreen: physical px on macOS mixed the primary display's scale with the window's own.
+  const k = MAC ? m.scaleFactor : 1;
   const { position: o, size } = m.workArea;
-  const gap = Math.round(32 * m.scaleFactor);
-  await win.setPosition(new PhysicalPosition(o.x + size.width - (await win.outerSize()).width - gap, o.y + gap));
+  const w = (await win.outerSize()).width / (MAC ? await win.scaleFactor() : 1);
+  const gap = await spotLength(32, m.scaleFactor);
+  await keepOnScreen(win, { x: (o.x + size.width) / k - w - gap, y: o.y / k + gap });
 }
 
 // A failed render or placement must not keep the card hidden and the loop unstarted: the next tick draws it again.

@@ -1,6 +1,6 @@
 // Run: npm test (Node 24 strips the types from espn.ts)
 import assert from "node:assert/strict";
-import { backoff, due, hidden, motion, nextDelay, parse, pick, searchUrl } from "./espn.ts";
+import { backoff, due, fold, hidden, isNewer, motion, nextDelay, parse, pick, refine, searchUrl, watching } from "./espn.ts";
 
 const H = 3_600_000;
 const now = Date.parse("2026-10-19T12:00Z");
@@ -69,6 +69,11 @@ assert.equal(motion(at2("in", 1, 0), at2("in", 1, 0, "68'")), undefined);
 assert.equal(motion(at2("in", 1, 0), { ...at2("in", 2, 0), id: "other" }), undefined);
 assert.equal(motion(at2("in", 1, 0), at2("post", 1, 0, "FT")), undefined);
 assert.equal(motion(undefined, at2("in", 1, 0)), undefined);
+// a delayed kickoff goes "in" before play: no motion then; when play starts straight from it, the status line changes
+const delayedAt = { ...at2("in", 0, 0, "Delay"), delayed: true };
+assert.equal(motion(at2("pre", undefined, undefined), delayedAt), undefined);
+assert.equal(motion(delayedAt, at2("in", 0, 0, "1'")), "secondhalf");
+assert.equal(parse(ev("d", 0, "in", { name: "STATUS_DELAYED" })).delayed, true);
 
 // 7.1 timing
 const m = (h, state) => parse(ev("m", h, state));
@@ -78,6 +83,28 @@ assert.equal(nextDelay(m(0.05, "pre"), now), 60_000); // inside kickoff - 5 min
 assert.equal(nextDelay(m(0.5, "pre"), now), 0.5 * H - 300_000);
 assert.equal(nextDelay(m(-3, "pre"), now), H); // 2h past kickoff and still not started
 assert.equal(nextDelay(m(-1, "post"), now), H);
+// a delayed match waits like a "pre", for 4h (a delay can stop play mid-match): a minute while watched, then the
+// usual hour once ESPN never clears it
+const d = (h) => parse(ev("d", h, "in", { name: "STATUS_DELAYED" }));
+assert.equal(nextDelay(d(-3), now), 60_000);
+assert.equal(nextDelay(d(-5), now), H);
+assert.equal(pick([ev("d", -0.5, "in", { name: "STATUS_DELAYED" }), ev("n", 5, "pre")], now).id, "d");
+assert.equal(pick([ev("d", -3, "in", { name: "STATUS_DELAYED" }), ev("n", 5, "pre")], now).id, "d");
+assert.equal(pick([ev("d", -5, "in", { name: "STATUS_DELAYED" }), ev("n", 5, "pre")], now).id, "n");
+// pick and watching share the 2h window
+for (const h of [-1.99, -2.01]) assert.equal(pick([ev("x", h, "pre")], now)?.id === "x", watching(m(h, "pre"), now));
+assert.equal(watching(m(1 / 12, "pre"), now), true); // kickoff - 5 min exactly
+assert.equal(watching(m(1 / 12 + 0.001, "pre"), now), false);
+// postponed: ESPN's "post" is shown as the match to come, never polled live
+const pp = parse(ev("pp", 3, "post", { name: "STATUS_POSTPONED" }));
+assert.deepEqual([pp.state, pp.postponed, watching(pp, now), nextDelay(pp, now)], ["pre", true, false, H]);
+
+// scoreboard overlay keeps the schedule's dark logos and league
+const sched = parse(ev("r", 0, "in"));
+sched.home.logo = "dark.png";
+const refined = refine(sched, { ...ev("r", 0, "in", { home: 1 }), league: undefined });
+assert.deepEqual([refined.home.logo, refined.league, refined.home.score], ["dark.png", "Premier League", 1]);
+assert.throws(() => refine(sched, { id: "r", competitions: [] })); // fetchSlot falls back to the schedules
 
 // multi-team: who refreshes this tick, which rows hide
 assert.equal(due([{ due: now - 1 }, { due: now + 1500 }, { due: now + 2500 }, { due: 0 }], now).length, 3);
@@ -92,4 +119,10 @@ assert.deepEqual(backoff({ status: 500, code: 2404 }, 1), { kind: "permanent", d
 assert.deepEqual(backoff({ status: 429 }, 2), { kind: "limited", delay: 120_000 });
 assert.deepEqual(backoff({ status: 403, retryAfter: 30 }, 5), { kind: "limited", delay: 30_000 });
 assert.deepEqual(backoff({}, 1), { kind: "permanent", delay: H }); // parse failure
+assert.deepEqual(backoff({ status: 429, retryAfter: 86_400 }, 1), { kind: "limited", delay: H }); // capped
+assert.deepEqual(backoff({ status: 404 }, 1), { kind: "permanent", delay: H });
+
+// team search and update check
+assert.deepEqual(["Brøndby", "København", "Atlético Madrid"].map(fold), ["brondby", "kobenhavn", "atletico madrid"]);
+assert.deepEqual([isNewer("1.10.0", "1.9.0"), isNewer("1.2.0", "1.2.0"), isNewer("1.2.0", "1.3.0")], [true, false, false]);
 console.log("espn ok");

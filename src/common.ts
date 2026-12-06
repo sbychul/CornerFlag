@@ -1,6 +1,7 @@
 // Shared by all windows: settings in localStorage (one WebView2 profile, so every window sees the same values),
 // formatting and the inline icons from the Figma design.
 import { emit, listen } from "@tauri-apps/api/event";
+import { isNewer } from "./espn.ts";
 import { LogicalPosition, PhysicalPosition, PhysicalSize, availableMonitors, currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 
 export type Team = {
@@ -142,8 +143,7 @@ export async function newerRelease(version: string) {
   const r = await fetch("https://api.github.com/repos/sbychul/CornerFlag/releases/latest", { signal: AbortSignal.timeout(10_000) });
   const latest = String(r.ok && (await r.json()).tag_name).replace(/^v/, "");
   if (!/^\d+(\.\d+)*$/.test(latest)) throw new Error(`no release tag (${r.status})`);
-  // numeric compare: 1.10.0 > 1.9.0; a dev build ahead of the release counts as up to date
-  return latest.localeCompare(version, undefined, { numeric: true }) > 0 ? latest : undefined;
+  return isNewer(latest, version) ? latest : undefined;
 }
 
 const svg = (size: number, body: string) =>

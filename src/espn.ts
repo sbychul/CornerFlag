@@ -11,6 +11,7 @@ export type Match = {
   state: "pre" | "in" | "post";
   detail: string; // status.type.shortDetail, e.g. 67', HT, FT
   postponed: boolean;
+  delayed: boolean; // ESPN marks a late kickoff "in" until it drops back to "pre" with the new time
   home: Side;
   away: Side;
   goal?: string; // latest goal line, live only
@@ -55,9 +56,11 @@ export function parse(e: any, league: string = e.league.abbreviation): Match {
     id: e.id,
     date: e.date,
     league,
-    state: type.state,
+    // ESPN sends a postponed match as "post": drawn as one, it showed 0–0 and Full-Time instead of its date and badge.
+    state: type.name === "STATUS_POSTPONED" ? "pre" : type.state,
     detail: type.shortDetail,
     postponed: type.name === "STATUS_POSTPONED",
+    delayed: type.name === "STATUS_DELAYED",
     home,
     away,
     goal: type.state === "in" ? goalLine(c.details, (home.score ?? 0) + (away.score ?? 0)) : undefined,
@@ -74,6 +77,11 @@ export function refine(m: Match, scoreboard: any): Match {
   return n;
 }
 
+/** Not started yet: "pre", or a delayed kickoff that ESPN already marks "in". */
+const waiting = (m: Match) => m.state === "pre" || m.delayed;
+/** How long after kickoff a waiting match is still followed. A delay can also stop play mid-match, so it gets longer. */
+const grace = (m: Match) => (m.delayed ? 4 : 2) * HOUR;
+
 /** Spec 5.1: live, next within 24h, last within 48h, next, nothing. A malformed event is skipped so it can't hide
  *  the others; only a schedule with none readable throws (spec 8). */
 export function pick(events: any[], now: number): Match | undefined {
@@ -87,11 +95,12 @@ export function pick(events: any[], now: number): Match | undefined {
   });
   if (real.length && !all.length) throw new Error("no readable event");
   const t = (m: Match) => Date.parse(m.date);
-  const live = all.find((m) => m.state === "in");
+  const live = all.find((m) => m.state === "in" && !m.delayed);
   if (live) return live;
   // A "pre" past watching()'s window was never updated (cancelled, stale): as the earliest it hid the real next match.
+  // A delayed one is held to the same window, or a delay ESPN never cleared kept the card on it.
   const next = all
-    .filter((m) => (m.postponed ? t(m) > now : m.state === "pre" && now - t(m) < 2 * HOUR))
+    .filter((m) => (m.postponed ? t(m) > now : waiting(m) && now - t(m) < grace(m)))
     .sort((a, b) => t(a) - t(b))[0];
   const last = all.filter((m) => m.state === "post" && !m.postponed).sort((a, b) => t(b) - t(a))[0];
   if (next && t(next) - now <= DAY) return next;
@@ -103,26 +112,29 @@ export function pick(events: any[], now: number): Match | undefined {
 export function watching(m: Match | undefined, now: number): boolean {
   if (!m) return false;
   const ko = Date.parse(m.date);
-  return m.state === "in" || (m.state === "pre" && !m.postponed && now >= ko - 5 * MIN && now < ko + 2 * HOUR);
+  return (m.state === "in" && !m.delayed) || (waiting(m) && !m.postponed && now >= ko - 5 * MIN && now < ko + grace(m));
 }
 
 export type Motion = "home" | "away" | "kickoff" | "halftime" | "secondhalf";
 
 /** Design 2.7: the motion to play when an update replaces `old` with `m` on the same live match. A goal wins over a phase change. */
 export function motion(old: Match | undefined, m: Match | undefined): Motion | undefined {
-  if (!old || !m || m.state !== "in" || old.id !== m.id) return;
+  if (!old || !m || m.state !== "in" || m.delayed || old.id !== m.id) return;
   const up = (k: "home" | "away") => (m[k].score ?? 0) > (old[k].score ?? 0);
   if (up("home")) return "home";
   if (up("away")) return "away";
   if (old.state === "pre") return "kickoff";
+  // A delayed match is already drawn live (score, Delayed badge): when play starts or resumes, only the status line
+  // changes, as at the second half. A kickoff from it lifted a second score over the ghost's.
+  if (old.delayed) return "secondhalf";
   if (old.state === "in" && (old.detail === "HT") !== (m.detail === "HT")) return m.detail === "HT" ? "halftime" : "secondhalf";
 }
 
 /** Spec 7.1: delay until the next refresh after a successful one. */
 export function nextDelay(m: Match | undefined, now: number): number {
-  if (m?.state === "in") return 10_000;
+  if (m?.state === "in" && !m.delayed) return 10_000;
   if (watching(m, now)) return MIN;
-  const untilWatch = m && m.state === "pre" && !m.postponed ? Date.parse(m.date) - 5 * MIN - now : Infinity;
+  const untilWatch = m && waiting(m) && !m.postponed ? Date.parse(m.date) - 5 * MIN - now : Infinity;
   return untilWatch > 0 ? Math.min(HOUR, untilWatch) : HOUR;
 }
 
@@ -132,7 +144,8 @@ export type Backoff = { delay: number; kind: "transient" | "limited" | "permanen
 /** Spec 8: classify the n-th consecutive failure (n >= 1). */
 export function backoff(f: Failure, n: number): Backoff {
   const grow = (base: number, cap: number) => Math.min(cap, base * 2 ** (n - 1));
-  if (f.status === 429 || f.status === 403) return { kind: "limited", delay: f.retryAfter ? f.retryAfter * 1000 : grow(MIN, HOUR) };
+  // Retry-After capped at the longest backoff: a day-long one stopped every team for a day.
+  if (f.status === 429 || f.status === 403) return { kind: "limited", delay: f.retryAfter ? Math.min(HOUR, f.retryAfter * 1000) : grow(MIN, HOUR) };
   if (f.network || (f.status !== undefined && f.status >= 500 && f.code !== 2404)) return { kind: "transient", delay: grow(10_000, 5 * MIN) };
   return { kind: "permanent", delay: HOUR };
 }
@@ -147,3 +160,12 @@ export const hidden = (ids: (string | undefined)[]) => ids.map((id, i) => !!id &
 /** Google search query, spec 5.2. */
 export const searchUrl = (m: Match) =>
   "https://www.google.com/search?q=" + encodeURIComponent(`${m.league} ${m.home.name} vs ${m.away.name} ${m.date.slice(0, 10)}`);
+
+// Pure helpers the other windows use, kept here so espn.test.mjs can reach them.
+
+/** Accents off, so "atletico" finds Atlético; ø is a letter of its own, so "brondby" finds Brøndby. Folding keeps the
+ *  length of Latin names, so the match can be bolded in place. */
+export const fold = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/ø/g, "o");
+
+/** Numeric compare: 1.10.0 > 1.9.0; a dev build ahead of the release counts as up to date. */
+export const isNewer = (latest: string, version: string) => latest.localeCompare(version, undefined, { numeric: true }) > 0;
